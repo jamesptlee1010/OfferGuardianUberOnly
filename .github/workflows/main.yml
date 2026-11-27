@@ -1,0 +1,504 @@
+name: Build Offer Guardian APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    name: Build Android v3.0.0 debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Expand bundled host-side tests for browser-friendly uploads
+        shell: bash
+        run: |
+          set -euo pipefail
+          while IFS= read -r -d '' bundle; do
+            folder="$(dirname "$bundle")"
+            unzip -q -o "$bundle" -d "$folder"
+          done < <(find . -type f -name tests_bundle.zip -not -path '*/.git/*' -print0)
+
+      - name: Locate the v3.0.0 project (ignore older nested versions)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t candidates < <(find . -path '*/app/build.gradle' -type f -not -path '*/.git/*' | sort)
+          selected=''
+          depth=9999
+          count=0
+          for file in "${candidates[@]}"; do
+            dir="${file%/app/build.gradle}"
+            if ! grep -Fq "versionName '3.0.0'" "$file"; then
+              echo "Skipping old-version project at $dir"
+              continue
+            fi
+            complete=true
+            for needed in settings.gradle build.gradle app/src/main/java/com/personal/offerguardian/OfferScreenEvaluator.java app/src/main/java/com/personal/offerguardian/OfferAccessibilityService.java tests/OfferDetectorStandaloneTest.java app/src/main/java/com/personal/offerguardian/OfferScanWatchdog.java tests/OfferScanWatchdogStandaloneTest.java app/src/main/java/com/personal/offerguardian/OfferHistoryStore.java app/src/main/java/com/personal/offerguardian/OfferHistoryCsvImport.java tests/OfferHistoryCsvImportStandaloneTest.java app/src/main/java/com/personal/offerguardian/OfferHistoryActivity.java app/src/main/java/com/personal/offerguardian/OfferRulesActivity.java app/src/main/java/com/personal/offerguardian/OfferRuleEngine.java app/src/main/java/com/personal/offerguardian/TieredOfferRules.java tests/TieredOfferRulesStandaloneTest.java tests/TieredPrefsStandaloneTest.java tests/stubs/android/content/Context.java tests/stubs/android/content/SharedPreferences.java app/src/main/java/com/personal/offerguardian/OfferHistoryStats.java tests/OfferHistoryStatsStandaloneTest.java app/src/main/java/com/personal/offerguardian/OfferHistoryFilters.java tests/OfferHistoryFiltersStandaloneTest.java tests/test_history_filters_sql.py app/src/main/java/com/personal/offerguardian/OfferHistorySort.java tests/OfferHistorySortStandaloneTest.java tests/test_history_sort_sql.py app/src/main/java/com/personal/offerguardian/OfferOverlay.java app/src/main/java/com/personal/offerguardian/OfferOverlayPolicy.java tests/OfferOverlayPolicyStandaloneTest.java app/src/main/java/com/personal/offerguardian/OfferAcceptanceEvidence.java tests/OfferAcceptanceEvidenceStandaloneTest.java app/src/main/java/com/personal/offerguardian/OfferSurfacePolicy.java tests/OfferSurfacePolicyStandaloneTest.java tests/OfferIdentityStandaloneTest.java tests/VisualDeclineDayNightStandaloneTest.java app/src/main/res/raw/decline_x_reference_dark.png app/src/main/java/com/personal/offerguardian/OfferExtractionGuard.java app/src/main/java/com/personal/offerguardian/OfferReadVerifier.java app/src/main/java/com/personal/offerguardian/OfferDeliveryCount.java app/src/main/java/com/personal/offerguardian/OfferCountVerifier.java tests/OfferDeliveryCountStandaloneTest.java app/src/main/java/com/personal/offerguardian/OfferSafeDecline.java app/src/main/java/com/personal/offerguardian/OfferBoundVerifier.java app/src/main/java/com/personal/offerguardian/OfferRetryBudget.java tests/OfferV095DeclineRegressionStandaloneTest.java tests/OfferDurationAndVerificationStandaloneTest.java tests/test_history_migration.py app/src/main/java/com/personal/offerguardian/OfferHistoryTimeWindow.java tests/OfferHistoryTimeWindowStandaloneTest.java tests/OfferHistoryTimeWindowSqlDump.java tests/test_history_time_sql.py tests/OfferV099SimplifiedStandaloneTest.java app/src/main/java/com/personal/offerguardian/OfferHistoryDeliveryFilter.java tests/OfferHistoryDeliveryFilterStandaloneTest.java tests/test_history_delivery_sql.py; do
+              if [ ! -f "$dir/$needed" ]; then
+                echo "Incomplete project $dir missing $needed"
+                complete=false
+                break
+              fi
+            done
+            if [ "$complete" != true ]; then continue; fi
+            count=$((count+1))
+            current=$(awk -F/ '{ print NF }' <<< "$dir")
+            if [ "$current" -lt "$depth" ]; then
+              depth="$current"
+              selected="$dir"
+            fi
+          done
+          if [ -z "$selected" ]; then
+            echo '::error::No full v3.0.0 source tree found. Upload ALL files, not only this workflow.'
+            find . -maxdepth 4 -type f | head -70
+            exit 1
+          fi
+          if [ "$count" -gt 1 ]; then
+            echo "::warning::$count v3.0.0 copies found; using the shallowest source tree. Please remove duplicates."
+          fi
+          echo "PROJECT_DIR=$(realpath "$selected")" >> "$GITHUB_ENV"
+          echo "Building v3.0.0 from $selected"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
+
+      - name: Install Android SDK 35
+        run: sdkmanager --install 'platforms;android-35' 'build-tools;35.0.0'
+
+      - name: Install Gradle 8.9 (no gradlew needed)
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.9'
+
+      - name: Test stalled screenshot watchdog, recovery and stale callback safety
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/guardian-tests"
+          javac -d "$RUNNER_TEMP/guardian-tests" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferScanWatchdog.java" \
+            "$PROJECT_DIR/tests/OfferScanWatchdogStandaloneTest.java"
+          java -cp "$RUNNER_TEMP/guardian-tests" \
+            com.personal.offerguardian.OfferScanWatchdogStandaloneTest
+          grep -Fq 'recoverStalledCapture(now);' \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferAccessibilityService.java"
+          grep -Fq 'if(!ownsFreshCapture(token)) return;' \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferAccessibilityService.java"
+          grep -Fq 'HEALTH_HEARTBEAT_TIME' \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/MainActivity.java"
+
+      - name: Test History CSV restore, legacy compatibility and invalid rows
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/guardian-tests"
+          javac -cp "$RUNNER_TEMP/guardian-tests" -d "$RUNNER_TEMP/guardian-tests" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferHistoryCsvImport.java" \
+            "$PROJECT_DIR/tests/OfferHistoryCsvImportStandaloneTest.java"
+          java -cp "$RUNNER_TEMP/guardian-tests" OfferHistoryCsvImportStandaloneTest
+          python3 "$PROJECT_DIR/tests/test_history_import_sql.py"
+
+      - name: Test payout parsing (Accept and Match)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/guardian-tests"
+          javac -d "$RUNNER_TEMP/guardian-tests" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferDetector.java" \
+            "$PROJECT_DIR/tests/OfferDetectorStandaloneTest.java"
+          java -cp "$RUNNER_TEMP/guardian-tests" \
+            com.personal.offerguardian.OfferDetectorStandaloneTest
+
+      - name: Test X detection for green and black cards
+        shell: bash
+        run: |
+          set -euo pipefail
+          javac -d "$RUNNER_TEMP/guardian-tests" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/VisualDeclineDetector.java" \
+            "$PROJECT_DIR/tests/VisualDeclineDetectorSyntheticTest.java"
+          java -Djava.awt.headless=true -cp "$RUNNER_TEMP/guardian-tests" \
+            com.personal.offerguardian.VisualDeclineDetectorSyntheticTest \
+            "$PROJECT_DIR/app/src/main/res/raw/decline_x_reference.png"
+
+      - name: Test automatic day/night Uber card recognition
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s "$PROJECT_DIR/app/src/main/res/raw/decline_x_reference_dark.png"
+          javac -cp "$RUNNER_TEMP/guardian-tests" -d "$RUNNER_TEMP/guardian-tests" \
+            "$PROJECT_DIR/tests/VisualDeclineDayNightStandaloneTest.java"
+          java -Djava.awt.headless=true -cp "$RUNNER_TEMP/guardian-tests" \
+            com.personal.offerguardian.VisualDeclineDayNightStandaloneTest \
+            "$PROJECT_DIR/app/src/main/res/raw/decline_x_reference.png" \
+            "$PROJECT_DIR/app/src/main/res/raw/decline_x_reference_dark.png"
+
+      - name: Test Uber-only foreground policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          javac -cp "$RUNNER_TEMP/guardian-tests" -d "$RUNNER_TEMP/guardian-tests" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferSurfacePolicy.java" \
+            "$PROJECT_DIR/tests/OfferSurfacePolicyStandaloneTest.java"
+          java -cp "$RUNNER_TEMP/guardian-tests" \
+            com.personal.offerguardian.OfferSurfacePolicyStandaloneTest
+          grep -Fq 'android:packageNames="com.ubercab.driver"' \
+            "$PROJECT_DIR/app/src/main/res/xml/offer_accessibility_service.xml"
+          grep -Fq 'isSupportedForeground()' \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferAccessibilityService.java"
+
+      - name: Test price is read from the matching offer card
+        shell: bash
+        run: |
+          set -euo pipefail
+          javac -cp "$RUNNER_TEMP/guardian-tests" -d "$RUNNER_TEMP/guardian-tests" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferScreenEvaluator.java" \
+            "$PROJECT_DIR/tests/OfferScreenEvaluatorStandaloneTest.java"
+          java -cp "$RUNNER_TEMP/guardian-tests" \
+            com.personal.offerguardian.OfferScreenEvaluatorStandaloneTest
+
+      - name: Test Uber OCR offer identity safeguard
+        shell: bash
+        run: |
+          set -euo pipefail
+          javac -cp "$RUNNER_TEMP/guardian-tests" -d "$RUNNER_TEMP/guardian-tests" \
+            "$PROJECT_DIR/tests/OfferIdentityStandaloneTest.java"
+          java -cp "$RUNNER_TEMP/guardian-tests" \
+            com.personal.offerguardian.OfferIdentityStandaloneTest
+
+      - name: Test high-value independent sound rule
+        shell: bash
+        run: |
+          set -euo pipefail
+          javac -d "$RUNNER_TEMP/guardian-tests" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferAlertRules.java" \
+            "$PROJECT_DIR/tests/OfferAlertRulesStandaloneTest.java"
+          java -cp "$RUNNER_TEMP/guardian-tests" \
+            com.personal.offerguardian.OfferAlertRulesStandaloneTest
+
+      - name: Check bundled independent alert tones and app settings
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s "$PROJECT_DIR/app/src/main/res/raw/alert_bright.wav"
+          test -s "$PROJECT_DIR/app/src/main/res/raw/alert_urgent.wav"
+          grep -Fq 'USAGE_ALARM' "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferAlert.java"
+          grep -Fq 'TEST high-value ring' "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/MainActivity.java"
+          grep -Fq "versionName '3.0.0'" "$PROJECT_DIR/app/build.gradle"
+          grep -Fq "v3.0.0" "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/MainActivity.java"
+
+      - name: Test offer history extraction and payout per kilometre
+        shell: bash
+        run: |
+          set -euo pipefail
+          javac -cp "$RUNNER_TEMP/guardian-tests" -d "$RUNNER_TEMP/guardian-tests" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferRate.java" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferDetailsParser.java" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferDeliveryCount.java" \
+            "$PROJECT_DIR/tests/OfferHistoryStandaloneTest.java"
+          java -cp "$RUNNER_TEMP/guardian-tests" com.personal.offerguardian.OfferHistoryStandaloneTest
+          test -s "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferHistoryActivity.java"
+          test -s "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferHistoryStore.java"
+          grep -Fq 'OfferHistoryActivity' "$PROJECT_DIR/app/src/main/AndroidManifest.xml"
+
+      - name: Verify duration OCR, payout stability, and legacy history migration
+        shell: bash
+        run: |
+          set -euo pipefail
+          javac -cp "$RUNNER_TEMP/guardian-tests" -d "$RUNNER_TEMP/guardian-tests" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferExtractionGuard.java" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferReadVerifier.java" \
+            "$PROJECT_DIR/tests/OfferDurationAndVerificationStandaloneTest.java"
+          java -cp "$RUNNER_TEMP/guardian-tests" \
+            com.personal.offerguardian.OfferDurationAndVerificationStandaloneTest
+          python3 "$PROJECT_DIR/tests/test_history_migration.py"
+          grep -Fq 'readVerifier.observe' \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferAccessibilityService.java"
+          grep -Fq 'OfferReadVerifier.Result verified=readVerifier.observe' \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferAccessibilityService.java"
+
+      - name: Test $5 payout, 61-/67-minute jobs and proven safe hour bounds
+        shell: bash
+        run: |
+          set -euo pipefail
+          javac -cp "$RUNNER_TEMP/guardian-tests" -d "$RUNNER_TEMP/guardian-tests" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferRuleEngine.java" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferSafeDecline.java" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferBoundVerifier.java" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferRetryBudget.java" \
+            "$PROJECT_DIR/tests/OfferV095DeclineRegressionStandaloneTest.java"
+          java -cp "$RUNNER_TEMP/guardian-tests" \
+            com.personal.offerguardian.OfferV095DeclineRegressionStandaloneTest
+          grep -Fq 'processBoundedDecline(' \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferAccessibilityService.java"
+          grep -Fq 'recordHourBound(' \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferHistoryStore.java"
+
+      - name: Test mandatory delivery count OCR, rule gating and two-frame safety
+        shell: bash
+        run: |
+          set -euo pipefail
+          javac -cp "$RUNNER_TEMP/guardian-tests" -d "$RUNNER_TEMP/guardian-tests" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferDeliveryCount.java" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferCountVerifier.java" \
+            "$PROJECT_DIR/tests/OfferDeliveryCountStandaloneTest.java"
+          java -cp "$RUNNER_TEMP/guardian-tests" \
+            com.personal.offerguardian.OfferDeliveryCountStandaloneTest
+          grep -Fq 'processDeliveryCountDecline(' \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferAccessibilityService.java"
+          grep -Fq 'recordCountRule(' \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferHistoryStore.java"
+          grep -Fq 'Prefs.tierKey' \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferRulesActivity.java"
+
+      - name: Test independent 1/2/3 delivery tiers and engine compatibility (v3.0.0)
+        shell: bash
+        run: |
+          set -euo pipefail
+          javac -cp "$RUNNER_TEMP/guardian-tests" -d "$RUNNER_TEMP/guardian-tests" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferRuleEngine.java" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/TieredOfferRules.java" \
+            "$PROJECT_DIR/tests/TieredOfferRulesStandaloneTest.java"
+          java -cp "$RUNNER_TEMP/guardian-tests" com.personal.offerguardian.TieredOfferRulesStandaloneTest
+          grep -Fq 'tierRules.configFor(parsed.deliveryCount)' \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferAccessibilityService.java"
+          grep -Fq 'tieredMode || activeRules.deliveriesOn' \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferAccessibilityService.java"
+          grep -Fq 'processTierPriceDecline(' \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferAccessibilityService.java"
+          grep -Fq 'tierRules.provenPriceFailure(parsed.deliveryCount,payout)' \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferAccessibilityService.java"
+          grep -Fq 'e.putBoolean(Prefs.TIERED_ACTIVE,true)' \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferRulesActivity.java"
+          grep -Fq 'Prefs.ruleSummary' \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/MainActivity.java"
+
+      - name: Test tier preferences and preserve legacy rules (v3.0.0)
+        shell: bash
+        run: |
+          set -euo pipefail
+          javac -cp "$RUNNER_TEMP/guardian-tests" -d "$RUNNER_TEMP/guardian-tests" \
+            "$PROJECT_DIR/tests/stubs/android/content/Context.java" \
+            "$PROJECT_DIR/tests/stubs/android/content/SharedPreferences.java" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferRuleEngine.java" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/TieredOfferRules.java" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/Prefs.java" \
+            "$PROJECT_DIR/tests/TieredPrefsStandaloneTest.java"
+          java -cp "$RUNNER_TEMP/guardian-tests" com.personal.offerguardian.TieredPrefsStandaloneTest
+          grep -Fq 'Prefs.TIERED_GENERATION' \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferRulesActivity.java"
+          grep -Fq 'lastRulesGeneration!=generation' \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferAccessibilityService.java"
+
+      - name: Test rate calculations and AND/OR combination logic
+        shell: bash
+        run: |
+          set -euo pipefail
+          javac -cp "$RUNNER_TEMP/guardian-tests" -d "$RUNNER_TEMP/guardian-tests" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferRuleEngine.java" \
+            "$PROJECT_DIR/tests/OfferRuleEngineStandaloneTest.java"
+          java -cp "$RUNNER_TEMP/guardian-tests" com.personal.offerguardian.OfferRuleEngineStandaloneTest
+          javac -cp "$RUNNER_TEMP/guardian-tests" -d "$RUNNER_TEMP/guardian-tests" \
+            "$PROJECT_DIR/tests/OfferHourlyRateStandaloneTest.java"
+          java -cp "$RUNNER_TEMP/guardian-tests" com.personal.offerguardian.OfferHourlyRateStandaloneTest
+          grep -Fq 'OfferRulesActivity' "$PROJECT_DIR/app/src/main/AndroidManifest.xml"
+
+      - name: Test average offer and estimated rate summaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          javac -cp "$RUNNER_TEMP/guardian-tests" -d "$RUNNER_TEMP/guardian-tests" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferHistoryStats.java" \
+            "$PROJECT_DIR/tests/OfferHistoryStatsStandaloneTest.java"
+          java -cp "$RUNNER_TEMP/guardian-tests" com.personal.offerguardian.OfferHistoryStatsStandaloneTest
+          grep -Fq 'statistics(selectedTab,searchTerm,cutoff,historyFilters,historyTime,deliveryQuickFilter,schedule)' \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferHistoryActivity.java"
+
+      - name: Test Advanced History Filters in Java and SQLite
+        shell: bash
+        run: |
+          set -euo pipefail
+          javac -cp "$RUNNER_TEMP/guardian-tests" -d "$RUNNER_TEMP/guardian-tests" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferHistoryFilters.java" \
+            "$PROJECT_DIR/tests/OfferHistoryFiltersStandaloneTest.java"
+          java -cp "$RUNNER_TEMP/guardian-tests" \
+            com.personal.offerguardian.OfferHistoryFiltersStandaloneTest
+          python3 "$PROJECT_DIR/tests/test_history_filters_sql.py"
+          grep -Fq 'statistics(selectedTab,searchTerm,cutoff,historyFilters,historyTime,deliveryQuickFilter,schedule)' \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferHistoryActivity.java"
+          grep -Fq 'list(selectedTab,searchTerm,cutoff,historyFilters' \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferHistoryActivity.java"
+          # History filters must not be read by the live Uber decision service.
+          ! grep -Fq 'OfferHistoryFilters' \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferAccessibilityService.java"
+
+      - name: Test verified delivery counts and History match percentage (v3.0.0)
+        shell: bash
+        run: |
+          set -euo pipefail
+          javac -cp "$RUNNER_TEMP/guardian-tests" -d "$RUNNER_TEMP/guardian-tests" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferHistoryDeliveryFilter.java" \
+            "$PROJECT_DIR/tests/OfferHistoryDeliveryFilterStandaloneTest.java"
+          java -cp "$RUNNER_TEMP/guardian-tests" OfferHistoryDeliveryFilterStandaloneTest
+          python3 "$PROJECT_DIR/tests/test_history_delivery_sql.py"
+          grep -Fq 'totalInTimeline(cutoff,historyTime,schedule)' \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferHistoryActivity.java"
+          grep -Fq 'values.put("delivery_count"' \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferHistoryStore.java"
+          ! grep -Fq 'OfferHistoryDeliveryFilter' \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferAccessibilityService.java"
+
+      - name: Test Offer History ordering and rate verification (v3.0.0)
+        shell: bash
+        run: |
+          set -euo pipefail
+          javac -cp "$RUNNER_TEMP/guardian-tests" -d "$RUNNER_TEMP/guardian-tests" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferHistorySort.java" \
+            "$PROJECT_DIR/tests/OfferHistorySortStandaloneTest.java"
+          java -cp "$RUNNER_TEMP/guardian-tests" \
+            com.personal.offerguardian.OfferHistorySortStandaloneTest
+          python3 "$PROJECT_DIR/tests/test_history_sort_sql.py"
+          grep -Fq 'store.list(selectedTab,searchTerm,cutoff,historyFilters,historySort' \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferHistoryActivity.java"
+          grep -Fq 'saveHistorySort();' \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferHistoryActivity.java"
+          grep -Fq 'OfferHistorySort sort' \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferHistoryStore.java"
+          ! grep -Fq 'OfferHistorySort' \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferAccessibilityService.java"
+
+      - name: Test local time-of-day History filter and simplified live decisions (v3.0.0)
+        shell: bash
+        run: |
+          set -euo pipefail
+          javac -cp "$RUNNER_TEMP/guardian-tests" -d "$RUNNER_TEMP/guardian-tests" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferHistoryTimeWindow.java" \
+            "$PROJECT_DIR/tests/OfferHistoryTimeWindowStandaloneTest.java"
+          java -cp "$RUNNER_TEMP/guardian-tests" com.personal.offerguardian.OfferHistoryTimeWindowStandaloneTest
+          grep -Fq 'renderWeekdayAndPeriods()' "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferHistoryActivity.java"
+          grep -Fq 'card.setOnLongClickListener' "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferHistoryActivity.java"
+          grep -Fq 'deleteById(long id)' "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferHistoryStore.java"
+          grep -Fq 'schedule.toSql()' "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferHistoryStore.java"
+          python3 "$PROJECT_DIR/tests/test_history_time_sql.py"
+          javac -cp "$RUNNER_TEMP/guardian-tests" -d "$RUNNER_TEMP/guardian-tests" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferDetector.java" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/VisualDeclineDetector.java" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferScreenEvaluator.java" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferDeliveryCount.java" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferDetailsParser.java" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferExtractionGuard.java" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferReadVerifier.java" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferCountVerifier.java" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferRuleEngine.java" \
+            "$PROJECT_DIR/tests/OfferV099SimplifiedStandaloneTest.java"
+          java -cp "$RUNNER_TEMP/guardian-tests" com.personal.offerguardian.OfferV099SimplifiedStandaloneTest
+          grep -Fq 'store.statistics(selectedTab,searchTerm,cutoff,historyFilters,historyTime,deliveryQuickFilter,schedule)' \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferHistoryActivity.java"
+          grep -Fq 'store.list(selectedTab,searchTerm,cutoff,historyFilters,historySort,historyTime' \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferHistoryActivity.java"
+          grep -Fq 'historyTime.toSql()' "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferHistoryStore.java" || \
+            grep -Fq 'timeWindow.toSql()' "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferHistoryStore.java"
+          ! grep -Fq 'OfferHistoryTimeWindow' \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferAccessibilityService.java"
+
+      - name: Test live overlay rule gating
+        shell: bash
+        run: |
+          set -euo pipefail
+          javac -cp "$RUNNER_TEMP/guardian-tests" -d "$RUNNER_TEMP/guardian-tests" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferOverlayPolicy.java" \
+            "$PROJECT_DIR/tests/OfferOverlayPolicyStandaloneTest.java"
+          java -cp "$RUNNER_TEMP/guardian-tests" com.personal.offerguardian.OfferOverlayPolicyStandaloneTest
+          grep -Fq 'TYPE_ACCESSIBILITY_OVERLAY' "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferOverlay.java"
+          grep -Fq 'FLAG_NOT_TOUCHABLE' "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferOverlay.java"
+          ! grep -Fq 'SYSTEM_ALERT_WINDOW' "$PROJECT_DIR/app/src/main/AndroidManifest.xml"
+
+      - name: Test conservative accepted-offer confirmation
+        shell: bash
+        run: |
+          set -euo pipefail
+          javac -cp "$RUNNER_TEMP/guardian-tests" -d "$RUNNER_TEMP/guardian-tests" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferAcceptanceEvidence.java" \
+            "$PROJECT_DIR/tests/OfferAcceptanceEvidenceStandaloneTest.java"
+          java -cp "$RUNNER_TEMP/guardian-tests" com.personal.offerguardian.OfferAcceptanceEvidenceStandaloneTest
+          grep -Fq 'markAcceptedIfUnknown' "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferHistoryStore.java"
+
+      - name: Check Java lifecycle methods are not duplicated
+        shell: bash
+        run: |
+          set -euo pipefail
+          history="$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferHistoryActivity.java"
+          count=$(grep -Ec 'void[[:space:]]+onResume[[:space:]]*\(' "$history" || true)
+          if [ "$count" -ne 1 ]; then
+            echo "::error::OfferHistoryActivity must define exactly one onResume(), found $count"
+            exit 1
+          fi
+
+      - name: Verify navigation monitoring removed and Uber retries retained
+        shell: bash
+        run: |
+          set -euo pipefail
+          service="$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferAccessibilityService.java"
+          xml="$PROJECT_DIR/app/src/main/res/xml/offer_accessibility_service.xml"
+          grep -Fq 'FAST_CONFIRM_MIN_CAPTURE_MS=430' "$service"
+          grep -Fq 'UBER_POLL_MS=900' "$service"
+          grep -Fq 'Math.max(0,visual.cardTop-28)' "$service"
+          grep -Fq 'android:packageNames="com.ubercab.driver"' "$xml"
+          if grep -Eiq 'waze|com\.waze' "$service" "$xml" "$PROJECT_DIR/app/src/main/AndroidManifest.xml"; then
+            echo '::error::Navigation monitoring has not been fully removed.'
+            exit 1
+          fi
+          javac -cp "$RUNNER_TEMP/guardian-tests" -d "$RUNNER_TEMP/guardian-tests" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferScanTiming.java"
+
+      - name: Test Uber-only retry isolation, OCR and history deduplication
+        shell: bash
+        run: |
+          set -euo pipefail
+          javac -cp "$RUNNER_TEMP/guardian-tests" -d "$RUNNER_TEMP/guardian-tests" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/UberDeclineRetry.java" \
+            "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferHistoryDedup.java" \
+            "$PROJECT_DIR/tests/UberOnly30Test.java"
+          java -cp "$RUNNER_TEMP/guardian-tests" com.personal.offerguardian.UberOnly30Test
+          if grep -Eiq 'com\.doordash|NotificationListenerService|QuickControls|CrossPlatformPolicy|DoorDashOffer' "$PROJECT_DIR/app/src/main/AndroidManifest.xml" "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/OfferAccessibilityService.java" "$PROJECT_DIR/app/src/main/java/com/personal/offerguardian/MainActivity.java"; then exit 1; fi
+
+      - name: Compile installable Android APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle --no-daemon --stacktrace --project-dir "$PROJECT_DIR" :app:assembleDebug
+
+      - name: Verify APK version and collect
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp "$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk" dist/OfferGuardian-v3.0.0-debug.apk
+          "${ANDROID_SDK_ROOT}/build-tools/35.0.0/aapt" dump badging dist/OfferGuardian-v3.0.0-debug.apk \
+            | grep -F "versionName='3.0.0'"
+          sha256sum dist/OfferGuardian-v3.0.0-debug.apk
+
+      - name: Publish downloadable APK
+        uses: actions/upload-artifact@v6
+        with:
+          name: OfferGuardian-v3.0.0-installable-APK
+          path: dist/OfferGuardian-v3.0.0-debug.apk
+          retention-days: 30
+          if-no-files-found: error
